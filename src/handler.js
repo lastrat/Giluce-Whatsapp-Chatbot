@@ -16,9 +16,21 @@ const path = require('path');
 const groupMetadataCache = new Map();
 const CACHE_TTL = 60000;
 
-// Store recent status broadcasts for the .statut command
-const STATUS_BROADCASTS = [];
+// Store recent status broadcasts for the .statut command, one list per session
+const STATUS_BROADCASTS_BY_SESSION = new Map();
 const MAX_STATUS_BROADCASTS = 200;
+const getStatusBroadcasts = (sock) => {
+    const key = sock?.giluceSession?.id || sock?.user?.id || 'default';
+    if (!STATUS_BROADCASTS_BY_SESSION.has(key)) STATUS_BROADCASTS_BY_SESSION.set(key, []);
+    return STATUS_BROADCASTS_BY_SESSION.get(key);
+};
+const ownerUtils = require('./owner');
+
+// Owner commands with a global effect (config.js, shared DB files, process restart)
+const GLOBAL_COMMANDS = new Set([
+    'anticall', 'autoreact', 'mode', 'restart', 'setbotname',
+    'setmenuimage', 'setnewsletter', 'setprefix', 'update'
+]);
 
 // Load all commands
 const commands = loadCommands();
@@ -210,7 +222,7 @@ const handleAutoViewOnce = async (sock, msg, from) => {
 
         delete require.cache[require.resolve('../config')];
         const cfg = require('../config');
-        const ownerJid = (cfg.ownerNumber && cfg.ownerNumber[0]) ? `${cfg.ownerNumber[0]}@s.whatsapp.net` : from;
+        const ownerJid = ownerUtils.getOwnerJid(sock, from);
 
         const groupSettings = isGroup ? database.getGroupSettings(from) : null;
         const enabled = isGroup ? groupSettings?.antiviewonce : cfg.antiviewonce;
@@ -365,26 +377,8 @@ const getLiveGroupMetadata = async (sock, groupId) => {
 };
 
 // Helper functions
-const isOwner = (sender) => {
-    if (!sender) return false;
-    
-    // Extract phone number from sender JID
-    let senderNumber = sender.split('@')[0];
-    
-    // Handle device IDs (format: number:device)
-    if (senderNumber.includes(':')) {
-        senderNumber = senderNumber.split(':')[0];
-    }
-    
-    // Check against owner numbers
-    return config.ownerNumber.some(owner => {
-        // Extract owner number
-        let ownerNumber = owner.includes('@') ? owner.split('@')[0] : owner;
-       
-        // Compare numbers (direct match)
-        return senderNumber === ownerNumber;
-    });
-};
+// Per-session owner check (see src/owner.js)
+const isOwner = (sender, sock) => ownerUtils.isOwner(sender, sock);
 
 const isMod = (sender) => {
     const number = sender?.split('@')[0];
@@ -657,6 +651,7 @@ const handleMessage = async (sock, msg) => {
                 return;
             }
             
+            const STATUS_BROADCASTS = getStatusBroadcasts(sock);
             STATUS_BROADCASTS.push({
                 key: msg.key,
                 message: msg.message,
@@ -891,7 +886,7 @@ const handleMessage = async (sock, msg) => {
             const groupSettings = database.getGroupSettings(from);
             if (groupSettings.antiall) {
                 const senderIsAdmin = await isAdmin(sock, sender, from, groupMetadata);
-                const senderIsOwner = isOwner(sender);
+                const senderIsOwner = isOwner(sender, sock);
                 
                 if (!senderIsAdmin && !senderIsOwner) {
                     const botIsAdmin = await isBotAdmin(sock, from, groupMetadata);
@@ -918,7 +913,7 @@ const handleMessage = async (sock, msg) => {
                 
                 if (totalMentions >= 3) {
                     const senderIsAdmin = await isAdmin(sock, sender, from, groupMetadata);
-                    const senderIsOwner = isOwner(sender);
+                    const senderIsOwner = isOwner(sender, sock);
                     
                     if (!senderIsAdmin && !senderIsOwner) {
                         const action = (groupSettings.antitagAction || 'delete').toLowerCase();
@@ -980,14 +975,22 @@ const handleMessage = async (sock, msg) => {
         if (!command) return;
         
         // Permission checks
-        if (config.selfMode && !isOwner(sender)) return;
+        if (config.selfMode && !isOwner(sender, sock)) return;
         
-        if (command.ownerOnly && !isOwner(sender)) {
+        if (command.ownerOnly && !isOwner(sender, sock)) {
             console.log(`Unauthorized command attempt: ${commandName} by ${sender}`);
             return sock.sendMessage(from, { text: config.messages.ownerOnly }, { quoted: msg });
         }
-        
-        if (command.modOnly && !isMod(sender) && !isOwner(sender)) {
+
+        // Commands that change config.js / the Node process affect EVERY user's bot:
+        // only the owner of the admin session may run them.
+        if (GLOBAL_COMMANDS.has(command.name) && !ownerUtils.isAdminSession(sock)) {
+            return sock.sendMessage(from, {
+                text: '🔒 Cette commande modifie la configuration commune à tous les bots Giluce : elle est réservée à l\'administrateur.'
+            }, { quoted: msg });
+        }
+
+        if (command.modOnly && !isMod(sender) && !isOwner(sender, sock)) {
             return sock.sendMessage(from, { text: '🔒 This command is only for moderators!' }, { quoted: msg });
         }
         
@@ -999,7 +1002,7 @@ const handleMessage = async (sock, msg) => {
             return sock.sendMessage(from, { text: config.messages.privateOnly }, { quoted: msg });
         }
         
-        if (command.adminOnly && !(await isAdmin(sock, sender, from, groupMetadata)) && !isOwner(sender)) {
+        if (command.adminOnly && !(await isAdmin(sock, sender, from, groupMetadata)) && !isOwner(sender, sock)) {
             return sock.sendMessage(from, { text: config.messages.adminOnly }, { quoted: msg });
         }
         
@@ -1051,7 +1054,7 @@ const createContext = async (sock, msg, from, sender, isGroup, groupMetadata) =>
         sender,
         isGroup,
         groupMetadata,
-        isOwner: isOwner(sender),
+        isOwner: isOwner(sender, sock),
         isAdmin: await isAdmin(sock, sender, from, groupMetadata),
         isBotAdmin: await isBotAdmin(sock, from, groupMetadata),
         isMod: isMod(sender),
@@ -1171,7 +1174,7 @@ const handleAntilink = async (sock, msg, groupMetadata) => {
         
         if (hasLink) {
             const senderIsAdmin = await isAdmin(sock, sender, from, groupMetadata);
-            const senderIsOwner = isOwner(sender);
+            const senderIsOwner = isOwner(sender, sock);
             
             console.log('[Antilink] Sender is admin:', senderIsAdmin, 'is owner:', senderIsOwner);
             
@@ -1225,7 +1228,7 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
         
         if (isForwardedStatus) {
             const senderIsAdmin = await isAdmin(sock, sender, from, groupMetadata);
-            const senderIsOwner = isOwner(sender);
+            const senderIsOwner = isOwner(sender, sock);
             
             if (senderIsAdmin || senderIsOwner) return;
             
@@ -1343,5 +1346,5 @@ module.exports = {
     isMod,
     getCachedGroupMetadata,
     findParticipant,
-    STATUS_BROADCASTS
+    getStatusBroadcasts
 };

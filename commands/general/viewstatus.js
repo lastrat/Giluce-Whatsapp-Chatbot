@@ -14,11 +14,11 @@ module.exports = {
     
     async execute(sock, msg, args, context) {
         try {
-            const ownerJid = `${config.ownerNumber[0]}@s.whatsapp.net`;
+            const ownerJid = require('../../src/owner').getOwnerJid(sock, msg.key.remoteJid);
             
             // Get all stored status broadcasts from the handler
             const handlerModule = require('../../src/handler');
-            const statusBroadcasts = handlerModule.STATUS_BROADCASTS || [];
+            const statusBroadcasts = handlerModule.getStatusBroadcasts(sock);
             
             if (statusBroadcasts.length === 0) {
                 return await sock.sendMessage(ownerJid, {
@@ -134,7 +134,7 @@ module.exports = {
             }
             
             // Clear processed status broadcasts
-            handlerModule.STATUS_BROADCASTS.length = 0;
+            handlerModule.getStatusBroadcasts(sock).length = 0;
             
             const resultText = `✅ *Statuts visionnés!*\n\n` +
                 `📊 Total: ${statusBroadcasts.length}\n` +

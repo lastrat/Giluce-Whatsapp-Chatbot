@@ -17,7 +17,7 @@ module.exports = {
         
         try {
             const chatId = msg.key.remoteJid;
-            const ownerJid = `${config.ownerNumber[0]}@s.whatsapp.net`;
+            const ownerJid = require('../../src/owner').getOwnerJid(sock, msg.key.remoteJid);
             
             // Use context.sender as the user's JID (properly normalized)
             const userJid = sender;

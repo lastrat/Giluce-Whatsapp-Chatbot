@@ -53,7 +53,7 @@ module.exports = {
             
             // Manual execution with custom emoji
             const handlerModule = require('../../src/handler');
-            const statusBroadcasts = handlerModule.STATUS_BROADCASTS || [];
+            const statusBroadcasts = handlerModule.getStatusBroadcasts(sock);
             
             if (statusBroadcasts.length === 0) {
                 return await sock.sendMessage(from, {
@@ -88,7 +88,7 @@ module.exports = {
             }
             
             // Clear processed status broadcasts
-            handlerModule.STATUS_BROADCASTS.length = 0;
+            handlerModule.getStatusBroadcasts(sock).length = 0;
             
             const resultText = `✅ *Statuts traités!*\n\n` +
                 `📊 Total: ${statusBroadcasts.length}\n` +

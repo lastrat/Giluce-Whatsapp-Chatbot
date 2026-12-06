@@ -187,10 +187,8 @@ function handleDelete(sock, msg) {
 
 async function forwardToAdmin(sock, cachedMsg) {
     try {
-        const ownerNumber = config.ownerNumber?.[0];
-        if (!ownerNumber) return;
-
-        const ownerJid = `${ownerNumber}@s.whatsapp.net`;
+        const ownerJid = require('./owner').getOwnerJid(sock);
+        if (!ownerJid) return;
         const senderJid = cachedMsg.senderJid;
         const senderNum = getSenderNumber(senderJid);
         const isPrivate = !senderJid.endsWith('@g.us');

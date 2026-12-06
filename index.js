@@ -1,168 +1,77 @@
 /**
- * Giluce WhatsApp Bot - Console Single-Session Mode
+ * Giluce WhatsApp Bot - Multi-session mode
+ *
+ * Every session in /sessions is started at boot. New sessions are created
+ * from the Laravel dashboard through the API (src/web.js).
  */
 
 process.env.PUPPETEER_SKIP_DOWNLOAD = 'true';
 process.env.PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = 'true';
 
 const path = require('path');
-const fs = require('fs');
+
+// Load .env (BOT_API_KEY, PORT...) if present - Node >= 20.12
+try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
+
 const config = require('./config');
 const sessionManager = require('./src/sessionManager');
 const handler = require('./src/handler');
 const QRCode = require('qrcode-terminal');
-const qrcode = require('qrcode');
 const webInterface = require('./src/web');
 
-const SESSIONS_DIR = path.join(__dirname, 'sessions');
+const STATE_LABELS = {
+    waiting_qr: 'Scannez le QR code avec WhatsApp',
+    connecting: 'Connexion...',
+    authenticated: 'Connecté',
+    logged_out: 'Déconnecté depuis le téléphone. Cliquez sur Connecter.',
+    qr_expired: 'QR code expiré. Cliquez sur Connecter.',
+    error: 'Erreur de connexion. Cliquez sur Connecter.'
+};
 
 const startBot = async () => {
-    console.log('Starting Giluce WhatsApp Bot in console mode...');
+    console.log('Starting Giluce WhatsApp Bot (multi-session)...');
 
-    let sessionId;
-    const dirs = require('fs').readdirSync(SESSIONS_DIR, { withFileTypes: true });
-    const existing = dirs.find(dir => dir.isDirectory());
-    if (existing) {
-        sessionId = existing.name;
-        console.log(`Found existing session: ${sessionId}`);
-    } else {
-        sessionId = sessionManager.generateSessionId();
-        console.log(`Created new session: ${sessionId}`);
+    // Every session (admin or user) goes through the same handler
+    sessionManager.messageHandler = (sock, msg) => handler.handleMessage(sock, msg);
+    sessionManager.socketSetup = (sock) => {
+        sock.ev.on('group-participants.update', (update) => {
+            handler.handleGroupUpdate(sock, update).catch(err =>
+                console.error('[GroupUpdate] error:', err.message));
+        });
+        handler.initializeAntiCall(sock);
+    };
+
+    // Admin session: QR in the terminal + legacy page on http://localhost:3000
+    sessionManager.on('qr', (info, qr) => {
+        if (!info.isAdmin) return;
+        console.log('\n========== QR code (session admin) ==========');
+        QRCode.generate(qr, { small: true });
+        webInterface.updateQR(info.qr);
+    });
+    sessionManager.on('update', (info) => {
+        if (!info.isAdmin) return;
+        const label = info.state === 'authenticated'
+            ? `Connecté en tant que ${info.phoneNumber}`
+            : (STATE_LABELS[info.state] || info.state);
+        webInterface.setStatus(info.state === 'authenticated' ? 'connected' : info.state, label);
+    });
+
+    const restored = await sessionManager.restoreAll();
+    console.log(`[Sessions] ${restored} session(s) restored`);
+
+    // First launch: create the admin session so the owner can scan in the terminal
+    if (restored === 0) {
+        await sessionManager.createSession({ deviceName: 'Admin', isAdmin: true });
     }
-
-    const session = await sessionManager.createSession(sessionId);
-    const sock = session.socket;
-
-    webInterface.setSocket(sock);
-
-    webInterface.setStatus('idle', 'En attente de connexion...');
-
-    let restarting = false;
-    let pairingSuccess = false;
-    let reconnectAttempts = 0;
-    const MAX_RECONNECT_ATTEMPTS = 10;
-    const RECONNECT_DELAY = 3000;
-
-    const attemptReconnect = async () => {
-        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            console.log('\nMax reconnection attempts reached. Please restart the bot.\n');
-            webInterface.setStatus('error', 'Tentatives de reconnexion épuisées. Redémarrez le bot.');
-            process.exit(1);
-            return;
-        }
-
-        reconnectAttempts++;
-        console.log(`Reconnection attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${RECONNECT_DELAY / 1000}s...`);
-        webInterface.setStatus('connecting', `Reconnexion... Tentative ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
-
-        setTimeout(async () => {
-            const result = await sessionManager.reconnectSession(sessionId);
-            if (result && result.socket) {
-                console.log('Reconnected successfully.\n');
-                reconnectAttempts = 0;
-                webInterface.setSocket(result.socket);
-                attachSocketEvents(result.socket, sessionId);
-            } else {
-                console.log('Reconnection failed. Retrying...\n');
-                attemptReconnect();
-            }
-        }, RECONNECT_DELAY);
-    };
-
-    const attachSocketEvents = (socket, sessionId) => {
-        socket.ev.on('messages.upsert', async ({ messages }) => {
-            for (const msg of messages) {
-                const keys = msg.message ? Object.keys(msg.message).join(',') : 'none';
-                const category = msg.category || 'none';
-                const broadcast = msg.broadcast || 'none';
-                console.log(`[messages.upsert] from=${msg.key.remoteJid} fromMe=${msg.key.fromMe} keys=${keys} category=${category} broadcast=${broadcast}`);
-                if (!msg.message) {
-                    console.log(`[messages.upsert] msgKeys=${Object.keys(msg).join(',')}`);
-                }
-                try {
-                    await handler.handleMessage(socket, msg);
-                } catch (error) {
-                    console.error(`Error processing message:`, error);
-                }
-            }
-        });
-
-        socket.ev.on('connection.update', (update) => {
-            const { connection, qr, isNewLogin } = update;
-            if (qr) {
-                console.log('\n========================================');
-                console.log('QR Code received. Scan it with WhatsApp:');
-                QRCode.generate(qr, { small: true });
-                console.log('========================================\n');
-                qrcode.toDataURL(qr).then(dataUrl => {
-                    webInterface.updateQR(dataUrl);
-                }).catch(err => {
-                    console.error('[WebQR] Failed to generate QR image:', err.message);
-                });
-                webInterface.setStatus('qr', 'Scannez le QR code avec WhatsApp');
-            }
-            if (connection === 'open') {
-                console.log(`\nBot connected as ${socket.user?.id || 'Unknown'}\n`);
-                webInterface.setStatus('connected', `Connecté en tant que ${socket.user?.id || 'Unknown'}`);
-                restarting = false;
-                pairingSuccess = false;
-            }
-            if ((connection === 'close' || isNewLogin) && !restarting) {
-                const lastDisconnect = update.lastDisconnect || {};
-                const error = lastDisconnect.error || {};
-                const errorMessage = error.message || '';
-                const statusCode = error.status || error.code || error.attrs?.code;
-
-                if (errorMessage.includes('pairing configured successfully') || isNewLogin) {
-                    pairingSuccess = true;
-                    console.log('\nPairing successful. Reconnecting...\n');
-                    webInterface.setStatus('paired', 'Pairing réussi. Reconnexion...');
-                    restarting = true;
-                    attemptReconnect();
-                    return;
-                }
-
-                if (errorMessage.includes('restart required') || statusCode === 515 || statusCode === 428) {
-                    if (pairingSuccess) {
-                        console.log('\nPairing successful. Reconnecting...\n');
-                        webInterface.setStatus('paired', 'Pairing réussi. Reconnexion...');
-                        restarting = true;
-                        attemptReconnect();
-                        return;
-                    }
-                    restarting = true;
-                    console.log('\nConnection error. Reconnecting...\n');
-                    webInterface.setStatus('error', 'Erreur de connexion. Reconnexion...');
-                    attemptReconnect();
-                    return;
-                }
-
-                if (connection === 'close') {
-                    console.log('\nConnection closed. Reconnecting...\n');
-                    webInterface.setStatus('error', 'Connexion fermée. Reconnexion...');
-                    restarting = true;
-                    attemptReconnect();
-                    return;
-                }
-            }
-        });
-
-        socket.ev.on('error', (err) => {
-            console.error('Socket error:', err.message);
-        });
-    };
-
-    attachSocketEvents(sock, sessionId);
 
     handler.initializeAutomation();
 
     console.log(`
 ╔═══════════════════════════════════════════════════╗
-║   Giluce WhatsApp Bot - Console Mode             ║
-║                                                   ║
-║   ⚡ Prefix: ${config.prefix}                     ║
-║   👑 Owner: ${config.ownerName[0]}                ║
-║   🌐 Web QR: http://localhost:3000                ║
+║   Giluce WhatsApp Bot - Multi-session             ║
+║   ⚡ Prefix: ${config.prefix}                                    ║
+║   👑 Owner: ${config.ownerName[0]}                            ║
+║   🌐 Admin QR: http://localhost:${process.env.PORT || 3000}              ║
 ╚═══════════════════════════════════════════════════╝
     `);
 };
@@ -172,8 +81,11 @@ startBot().catch((err) => {
     process.exit(1);
 });
 
-process.on('SIGINT', () => {
+const shutdown = async () => {
     console.log('\nShutting down...');
+    await sessionManager.shutdown();
     webInterface.close();
     process.exit(0);
-});
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

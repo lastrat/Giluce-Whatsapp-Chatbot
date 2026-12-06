@@ -17,7 +17,7 @@ module.exports = {
         
         try {
             const chatId = msg.key.remoteJid;
-            const ownerJid = `${config.ownerNumber[0]}@s.whatsapp.net`;
+            const ownerJid = require('../../src/owner').getOwnerJid(sock, msg.key.remoteJid);
 
             // Try to get contextInfo from different message types
             const ctx = msg.message?.extendedTextMessage?.contextInfo
