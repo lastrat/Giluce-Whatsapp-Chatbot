@@ -89,8 +89,33 @@ class User extends Authenticatable
      */
     public function activeSessions(): int
     {
-        // This will be implemented based on the sessions table
-        return 0;
+        return $this->whatsappSessions()->where('state', 'authenticated')->count();
+    }
+
+    /**
+     * WhatsApp sessions (bots) linked by this user
+     */
+    public function whatsappSessions(): HasMany
+    {
+        return $this->hasMany(WhatsAppSession::class);
+    }
+
+    /**
+     * Initials for the avatar, e.g. "Jean Dupont" -> "JD"
+     */
+    public function getInitialsAttribute(): string
+    {
+        $parts = preg_split('/\s+/', trim((string) $this->name)) ?: [];
+        $initials = mb_substr($parts[0] ?? '?', 0, 1) . (isset($parts[1]) ? mb_substr($parts[1], 0, 1) : '');
+        return mb_strtoupper($initials);
+    }
+
+    /**
+     * Plan name shown in the UI
+     */
+    public function getPlanLabelAttribute(): string
+    {
+        return $this->isPremium() ? 'Premium' : 'Gratuit';
     }
 
     /**

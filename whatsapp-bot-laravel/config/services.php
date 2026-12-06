@@ -36,5 +36,6 @@ return [
     ],
 
     'node_api_url' => env('NODE_API_URL', 'http://localhost:3000/api'),
+    'node_api_key' => env('NODE_API_KEY'),
 
 ];

@@ -2,243 +2,172 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Auth;
 use App\Models\WhatsAppSession;
+use App\Services\BotApi;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 
 class WhatsAppSessionController extends Controller
 {
-    private $nodeApiUrl;
-
-    public function __construct()
+    public function __construct(private BotApi $bot)
     {
-        $this->nodeApiUrl = config('services.node_api_url');
+    }
+
+    /** Session of the logged-in user, or 403. */
+    private function ownedSession(string $id): WhatsAppSession
+    {
+        $session = WhatsAppSession::forUser(Auth::id())->where('session_id', $id)->first();
+        abort_unless($session, 403, 'Cette session ne vous appartient pas.');
+        return $session;
     }
 
     public function index()
     {
+        [$sessions, $botOnline] = $this->bot->sessionsForUser(Auth::id());
         $user = Auth::user();
-        
-        // Get sessions from database for this user
-        $userSessions = WhatsAppSession::forUser($user->id)->get();
-        
-        // Also fetch from API to get current state
-        $response = Http::get($this->nodeApiUrl . '/sessions');
-        $apiSessions = $response->json();
-        
-        // Convert each session to object
-        $apiSessions = array_map(function($session) {
-            return (object) $session;
-        }, $apiSessions);
-        
-        // Sync database records for this user's sessions only
-        $this->syncUserSessionsWithDatabase($apiSessions, $user->id);
-        
-        // Get updated sessions from database
-        // dd($apiSessions);
-        $userSessions = WhatsAppSession::forUser($user->id)->get();
-        
-        // Map to API session format for display
-        $sessions = $userSessions->map(function($dbSession) use ($apiSessions) {
-            // Find matching API session
-            $apiSession = collect($apiSessions)->firstWhere('id', $dbSession->session_id);
-            if ($apiSession) {
-                return (object) [
-                    'id' => $apiSession->id,
-                    'name' => $apiSession->name ?? $dbSession->device_name,
-                    'phoneNumber' => $apiSession->phoneNumber ?? $dbSession->phone_number,
-                    'state' => $apiSession->state ?? $dbSession->state,
-                    'lastSeen' => $apiSession->lastSeen ?? $dbSession->last_seen,
-                ];
-            }
-            
-            return (object) [
-                'id' => $dbSession->session_id,
-                'name' => $dbSession->device_name,
-                'phoneNumber' => $dbSession->phone_number,
-                'state' => $dbSession->state,
-                'lastSeen' => $dbSession->last_seen,
-            ];
-        })->toArray();
-       
-        
-        return view('sessions.index', ['sessions' => $sessions]);
-    }
 
-    /**
-     * Sync sessions for a specific user - only update existing records, don't create new ones
-     */
-    private function syncUserSessionsWithDatabase(array $apiSessions, int $userId): void
-    {
-        // Get existing session IDs for this user from database
-        $localSessions = WhatsAppSession::forUser($userId)->get();
-        $localSessionIds = $localSessions->pluck('session_id')->toArray();
-        
-        // Update only the sessions that belong to this user
-        foreach ($localSessions as $localSession) {
-            
-            // Find matching session in API response
-            $apiSession = collect($apiSessions)->firstWhere('id', $localSession->session_id);
-            
-            if ($apiSession) {
-                $localSession->update([
-                    'device_name' => $apiSession->name ?? $localSession->device_name,
-                    'phone_number' => $apiSession->phoneNumber ?? $localSession->phone_number,
-                    'state' => $apiSession->state ?? $localSession->state,
-                    'last_seen' => isset($apiSession->lastSeen) ? now() : $localSession->last_seen,
-                ]);
-            }
-        }
-        
-        // Clean up: remove sessions that no longer exist in API for this user
-        $apiSessionIds = array_map(function($session) {
-            return $session->id;
-        }, $apiSessions);
-        
-        $sessionsToDelete = array_diff($localSessionIds, $apiSessionIds);
-        if (!empty($sessionsToDelete)) {
-            WhatsAppSession::forUser($userId)->whereIn('session_id', $sessionsToDelete)->delete();
-        }
+        return view('sessions.index', [
+            'sessions' => $sessions,
+            'botOnline' => $botOnline,
+            'maxSessions' => $user->max_sessions ?? 1,
+            'canCreate' => $sessions->count() < ($user->max_sessions ?? 1),
+        ]);
     }
 
     public function create()
     {
-        return view('sessions.create');
+        $user = Auth::user();
+        $count = $user->whatsappSessions()->count();
+
+        return view('sessions.create', [
+            'currentSessions' => $count,
+            'maxSessions' => $user->max_sessions ?? 1,
+            'canAddMore' => $count < ($user->max_sessions ?? 1),
+        ]);
     }
 
     public function store(Request $request)
     {
-        // Validate the request
         $request->validate([
-            'device_name' => 'required|string|max:255',
-        ]);
-        
+            'device_name' => ['required', 'string', 'max:100'],
+        ], [], ['device_name' => "nom de l'appareil"]);
+
         $user = Auth::user();
-        
-        // Get user's session count
-        $sessionCount = WhatsAppSession::forUser($user->id)->count();
-        
-        // Get max sessions based on user plan (default: 1 for free)
         $maxSessions = $user->max_sessions ?? 1;
-        
-        // Check if user has reached the session limit
-        if ($sessionCount >= $maxSessions) {
-            return back()->with('error', 'Vous avez atteint la limite de ' . $maxSessions . ' session(s) pour votre plan.');
+        if ($user->whatsappSessions()->count() >= $maxSessions) {
+            return back()->with('error', "Vous avez atteint la limite de {$maxSessions} session(s) de votre plan.");
         }
-        
-        // Create session via Node.js API
-        $response = Http::post($this->nodeApiUrl . '/sessions', [
-            'device_name' => $request->input('device_name')
+
+        $response = $this->bot->request('POST', '/sessions', ['device_name' => $request->input('device_name')]);
+        if (!$response || !$response->successful() || empty($response->json('sessionId'))) {
+            return back()->withInput()->with('error', 'Le serveur du bot est injoignable. Réessayez dans un instant.');
+        }
+
+        $sessionId = $response->json('sessionId');
+        $user->whatsappSessions()->create([
+            'session_id' => $sessionId,
+            'device_name' => $request->input('device_name'),
+            'state' => 'waiting_qr',
         ]);
-        
-        if ($response->successful()) {
-            $data = $response->json();
-            
-            // Save session to database with user_id
-            WhatsAppSession::create([
-                'user_id' => $user->id,
-                'session_id' => $data['sessionId'],
-                'device_name' => $request->input('device_name'),
-                'state' => 'waiting_qr',
-                'phone_number' => null,
-            ]);
-            
-            return redirect()->route('sessions.show', ['session' => $data['sessionId']]);
-        }
-        
-        return back()->with('error', 'Failed to create session');
+
+        return redirect()->route('sessions.show', ['session' => $sessionId]);
     }
 
     public function show($id)
     {
-        $user = Auth::user();
-        
-        // First check if this session belongs to the current user
-        $sessionExists = WhatsAppSession::forUser($user->id)
-            ->where('session_id', $id)
-            ->exists();
-        
-        if (!$sessionExists) {
-            abort(403, 'Cette session ne vous appartient pas.');
+        $db = $this->ownedSession($id);
+
+        $response = $this->bot->request('GET', '/sessions/' . $id);
+        $api = ($response && $response->successful()) ? $response->json() : [];
+        if ($api) {
+            $this->bot->syncFromApi($db, $api);
         }
-        
-        $response = Http::get($this->nodeApiUrl . '/sessions/' . $id);
-        $sessionData = (object) $response->json();
-        
-        // Update database record only for this user's session
-        WhatsAppSession::forUser($user->id)->where('session_id', $id)->update([
-            'phone_number' => $sessionData->phoneNumber ?? null,
-            'state' => $sessionData->state ?? 'unknown',
-            'last_seen' => isset($sessionData->lastSeen) ? now() : null,
-        ]);
-        
-        return view('sessions.show', ['session' => $sessionData]);
+
+        $session = (object) [
+            'id' => $db->session_id,
+            'name' => $db->device_name,
+            'phoneNumber' => $api['phoneNumber'] ?? $db->phone_number,
+            'state' => $api['state'] ?? ($response ? 'missing' : 'offline'),
+            'qr' => $api['qr'] ?? null,
+            'pairingCode' => $api['pairingCode'] ?? null,
+            'createdAt' => $db->created_at,
+        ];
+
+        return view('sessions.show', ['session' => $session, 'botOnline' => $response !== null]);
     }
 
+    /** Polled by the connect page every few seconds. */
     public function getQrCode($id)
     {
-        $response = Http::get($this->nodeApiUrl . '/sessions/' . $id);
-        $sessionData = $response->json();
-        
-        // Get QR code separately
-        $qrResponse = Http::get($this->nodeApiUrl . '/sessions/' . $id . '/qr');
-        $qrData = $qrResponse->json();
-        
-        // Return both session info and QR code
+        $db = $this->ownedSession($id);
+
+        $response = $this->bot->request('GET', '/sessions/' . $id);
+        if (!$response) {
+            return response()->json(['qr' => null, 'state' => 'offline', 'phoneNumber' => null]);
+        }
+        if (!$response->successful()) {
+            return response()->json(['qr' => null, 'state' => 'missing', 'phoneNumber' => null]);
+        }
+
+        $api = $response->json();
+        $this->bot->syncFromApi($db, $api);
+        $connected = ($api['state'] ?? null) === 'authenticated';
+
         return response()->json([
-            'qr' => $qrData['qr'] ?? null,
-            'state' => $sessionData['state'] ?? 'unknown',
-            'phoneNumber' => $sessionData['phoneNumber'] ?? null
+            'qr' => $api['qr'] ?? null,
+            'state' => $api['state'] ?? 'unknown',
+            'phoneNumber' => $connected ? ($api['phoneNumber'] ?? null) : null,
+            'pairingCode' => $api['pairingCode'] ?? null,
         ]);
     }
 
     public function reconnect($id)
     {
-        $user = Auth::user();
-        $response = Http::post($this->nodeApiUrl . '/sessions/' . $id . '/reconnect');
-        
-        // Update session state in database
-        WhatsAppSession::forUser($user->id)->where('session_id', $id)->update(['state' => 'waiting_qr']);
-        
-        return response()->json([
-            'message' => 'Reconnexion initiée'
-        ]);
+        $db = $this->ownedSession($id);
+
+        $response = $this->bot->request('POST', '/sessions/' . $id . '/reconnect');
+        if (!$response || !$response->successful()) {
+            return response()->json(['message' => 'Le serveur du bot est injoignable.'], 503);
+        }
+
+        $db->update(['state' => $response->json('session.state') ?? 'connecting']);
+
+        return response()->json(['message' => 'Reconnexion lancée']);
     }
 
-    public function getPairNumber()
+    /** Link with an 8-character code (WhatsApp > Linked devices > Link with phone number). */
+    public function pairingCode(Request $request, $id)
     {
-        $user = Auth::user();
-        
-        // For simplicity, we'll create a temporary session ID
-        // In a real implementation, you might want to use the user's latest session
-        $sessionId = 'temp_' . $user->id . '_' . time();
-        
-        $response = Http::get($this->nodeApiUrl . '/sessions/' . $sessionId . '/pair-number');
-        
-        if ($response->successful()) {
-            return response()->json([
-                'success' => true,
-                'pair_number' => $response->json()['pairNumber'] ?? null,
-                'message' => $response->json()['message'] ?? 'Use this pair number in WhatsApp > Settings > Linked Devices'
-            ]);
+        $this->ownedSession($id);
+
+        $request->validate([
+            'phone' => ['required', 'string', 'regex:/^\+?[0-9\s\-]{8,20}$/'],
+        ], ['phone.regex' => 'Numéro invalide. Utilisez le format international, ex : 237690000000.']);
+
+        $response = $this->bot->request('POST', '/sessions/' . $id . '/pairing-code', [
+            'phone' => preg_replace('/\D/', '', $request->input('phone')),
+        ], 30);
+
+        if (!$response) {
+            return response()->json(['success' => false, 'message' => 'Le serveur du bot est injoignable.'], 503);
         }
-        
-        return response()->json([
-            'success' => false,
-            'message' => 'Failed to get pair number'
-        ], 500);
+        if (!$response->successful()) {
+            return response()->json([
+                'success' => false,
+                'message' => $response->json('error') ?? 'Impossible de générer le code.',
+            ], 422);
+        }
+
+        return response()->json(['success' => true, 'code' => $response->json('pairingCode')]);
     }
 
     public function destroy($id)
     {
-        $user = Auth::user();
-        
-        Http::delete($this->nodeApiUrl . '/sessions/' . $id);
-        
-        // Delete from database for this user
-        WhatsAppSession::forUser($user->id)->where('session_id', $id)->delete();
-        
-        return redirect()->route('sessions.index');
+        $db = $this->ownedSession($id);
+
+        $this->bot->request('DELETE', '/sessions/' . $id);
+        $db->delete();
+
+        return redirect()->route('sessions.index')->with('success', "L'appareil « {$db->device_name} » a été supprimé.");
     }
 }

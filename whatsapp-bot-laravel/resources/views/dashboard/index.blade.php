@@ -1,217 +1,86 @@
 @extends('layouts.dashboard')
 
-@section('title', 'Dashboard - Giluce')
+@section('title', 'Tableau de bord')
 
 @section('content')
-<h1 class="page-title">Dashboard</h1>
-<p class="page-subtitle">Bienvenue! Voici un aperçu de votre activité WhatsApp.</p>
-
-<!-- Stats Grid - Always shown -->
-<div class="stats-grid">
-    <div class="stat-card blue">
-        <div class="stat-icon">
-            <i class="ph ph-chat-circle-dots"></i>
-        </div>
-        <div class="stat-value" id="messagesToday">0</div>
-        <div class="stat-label">Messages aujourd'hui</div>
-        <div class="stat-trend up">
-            <i class="ph ph-trend-up"></i>
-            <span>En attente de données</span>
-        </div>
-    </div>
-    
-    <div class="stat-card green">
-        <div class="stat-icon">
-            <i class="ph ph-users-three"></i>
-        </div>
-        <div class="stat-value" id="activeContacts">0</div>
-        <div class="stat-label">Contacts actifs</div>
-        <div class="stat-trend up">
-            <i class="ph ph-trend-up"></i>
-            <span>En attente de données</span>
-        </div>
-    </div>
-    
-    <div class="stat-card yellow">
-        <div class="stat-icon">
-            <i class="ph ph-paper-plane-tilt"></i>
-        </div>
-        <div class="stat-value" id="campaignsSent">0</div>
-        <div class="stat-label">Campagnes envoyées</div>
-        <div class="stat-trend up">
-            <i class="ph ph-trend-up"></i>
-            <span>En attente de données</span>
-        </div>
-    </div>
-    
-    <div class="stat-card purple">
-        <div class="stat-icon">
-            <i class="ph ph-robot"></i>
-        </div>
-        <div class="stat-value" id="aiResponses">0%</div>
-        <div class="stat-label">Réponses IA</div>
-        <div class="stat-trend up">
-            <i class="ph ph-trend-up"></i>
-            <span>En attente de données</span>
-        </div>
-    </div>
-</div>
-
-<!-- Cards Grid -->
-<div class="cards-grid">
-    <!-- Quick Actions -->
-    <div class="content-card">
-        <div class="card-header">
-            <h3 class="card-title">Actions Rapides</h3>
-        </div>
-        <div class="card-body">
-            <div class="quick-actions">
-                <button class="action-btn blue">
-                    <i class="ph ph-plus-circle"></i>
-                    <span>Nouveau message</span>
-                </button>
-                <button class="action-btn green">
-                    <i class="ph ph-users-plus"></i>
-                    <span>Ajouter contact</span>
-                </button>
-                <button class="action-btn yellow">
-                    <i class="ph ph-paper-plane-right"></i>
-                    <span>Nouvelle campagne</span>
-                </button>
-            </div>
-        </div>
-    </div>
-    
-    <!-- Recent Messages -->
-    <div class="content-card">
-        <div class="card-header">
-            <h3 class="card-title">Messages Récents</h3>
-            <a href="#" class="card-action">Voir tout</a>
-        </div>
-        <div class="card-body">
-            <div class="message-list" id="recentMessages">
-                <div class="message-item">
-                    <div class="message-avatar blue">--</div>
-                    <div class="message-content">
-                        <div class="message-name">Aucun message</div>
-                        <div class="message-text">Commencez une conversation</div>
-                    </div>
-                    <div class="message-time">--</div>
-                </div>
-            </div>
-        </div>
-    </div>
-    
-    <!-- WhatsApp Sessions -->
-    <div class="content-card wide">
-        <div class="card-header">
-            <h3 class="card-title">Sessions WhatsApp</h3>
-            @if(isset($canCreateSession) && $canCreateSession)
-            <button type="button" class="card-action" data-bs-toggle="modal" data-bs-target="#connectWhatsAppModal">
-                <i class="ph ph-plus"></i> Nouvelle session
-            </button>
+    <section class="welcome">
+        <div>
+            <h1>Bonjour {{ \Illuminate\Support\Str::before($user->name, ' ') }} 👋</h1>
+            @if ($sessions->isEmpty())
+                <p>Votre compte est prêt. Il ne reste qu'à connecter votre WhatsApp pour activer votre bot.</p>
+            @elseif ($connectedCount > 0)
+                <p>Votre bot est actif sur {{ $connectedCount }} numéro(s). Envoyez <code style="background: rgba(255,255,255,.12); padding: 1px 6px; border-radius: 5px;">.menu</code> sur WhatsApp pour voir toutes les commandes.</p>
+            @else
+                <p>Votre WhatsApp n'est pas encore connecté. Scannez le QR code pour activer le bot.</p>
             @endif
         </div>
+        @if ($canCreate)
+            <a href="{{ route('sessions.create') }}" class="btn btn-light btn-lg"><i class="ph ph-plus"></i> Connecter un WhatsApp</a>
+        @endif
+    </section>
+
+    <div class="stats">
+        <div class="stat">
+            <span class="icon-tile tone-green"><i class="ph ph-whatsapp-logo"></i></span>
+            <div><b>{{ $connectedCount }}</b><span>Numéro(s) connecté(s)</span></div>
+        </div>
+        <div class="stat">
+            <span class="icon-tile tone-blue"><i class="ph ph-devices"></i></span>
+            <div><b>{{ $sessions->count() }} / {{ $maxSessions }}</b><span>Appareils de votre plan</span></div>
+        </div>
+        <div class="stat">
+            <span class="icon-tile tone-yellow"><i class="ph ph-crown-simple"></i></span>
+            <div><b>{{ $user->plan_label }}</b><span>Plan actuel</span></div>
+        </div>
+        <div class="stat">
+            <span class="icon-tile {{ $botOnline ? 'tone-green' : 'tone-red' }}"><i class="ph ph-cpu"></i></span>
+            <div><b>{{ $botOnline ? 'En ligne' : 'Hors ligne' }}</b><span>Serveur du bot</span></div>
+        </div>
+    </div>
+
+    @unless ($botOnline)
+        <div class="alert alert-warning">
+            <i class="ph ph-warning"></i>
+            <div>Le serveur du bot ne répond pas pour le moment. Vos numéros reprendront automatiquement dès son retour.</div>
+        </div>
+    @endunless
+
+    <div class="card">
+        <div class="card-head">
+            <h2><i class="ph ph-devices"></i> Mes WhatsApp</h2>
+            @if ($sessions->isNotEmpty())
+                <a href="{{ route('sessions.index') }}" class="btn btn-ghost btn-sm">Tout voir <i class="ph ph-arrow-right"></i></a>
+            @endif
+        </div>
+        @if ($sessions->isEmpty())
+            <div class="empty">
+                <span class="icon-tile tone-green"><i class="ph ph-qr-code"></i></span>
+                <h3>Aucun WhatsApp connecté</h3>
+                <p>Scannez un QR code depuis votre téléphone et votre bot sera actif en moins de 2 minutes.</p>
+                <a href="{{ route('sessions.create') }}" class="btn btn-primary"><i class="ph ph-plus"></i> Connecter mon WhatsApp</a>
+            </div>
+        @else
+            @include('partials.sessions-table', ['sessions' => $sessions->take(5)])
+        @endif
+    </div>
+
+    <div class="card">
+        <div class="card-head"><h2><i class="ph ph-lightning"></i> Pour bien démarrer</h2></div>
         <div class="card-body">
-            <div class="table-responsive">
-                <table class="data-table" id="sessionsTable">
-                    <thead>
-                        <tr>
-                            <th>Appareil</th>
-                            <th>Téléphone</th>
-                            <th>Statut</th>
-                            <th>Dernière activité</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="sessionsBody">
-                        @foreach ($sessions as $session)
-                        <tr>
-                            <td>
-                                <div style="display: flex; align-items: center; gap: 10px;">
-                                    <i class="ph ph-device-mobile" style="font-size: 1.5rem; color: var(--secondary);"></i>
-                                    <div>
-                                        <div style="font-weight: 600;">{{ $session->name ?? 'Unknown' }}</div>
-                                        <div style="font-size: 0.8rem; color: var(--gray);">{{ $session->id }}</div>
-                                    </div>
-                                </div>
-                            </td>
-                            <td>{{ $session->phoneNumber ?? 'Non connecté' }}</td>
-                            <td>
-                                @if ($session->state === 'authenticated')
-                                    <span class="status-badge connected"><span class="status-dot"></span>Connecté</span>
-                                @elseif ($session->state === 'waiting_qr')
-                                    <span class="status-badge waiting"><span class="status-dot"></span>En attente</span>
-                                @else
-                                    <span class="status-badge connecting"><span class="status-dot"></span>Connexion</span>
-                                @endif
-                            </td>
-                            <td>{{ $session->lastSeen ? \Carbon\Carbon::parse($session->lastSeen)->diffForHumans() : 'Jamais' }}</td>
-                            <td>
-                                <div class="action-btns">
-                                    <a href="/sessions/{{ $session->id }}" class="btn-view" title="Voir"><i class="ph ph-eye"></i></a>
-                                    <a href="javascript:void(0)" class="btn-refresh" title="Reconnecter" onclick="if(confirm('Reconnecter cette session ?')) { fetch('/sessions/{{ $session->id }}/reconnect', { method: 'POST', headers: { 'X-CSRF-TOKEN': '{{ csrf_token() }}' } }).then(() => location.reload()); }"><i class="ph ph-arrows-clockwise"></i></a>
-                                    <form action="/sessions/{{ $session->id }}" method="POST" class="d-inline" onsubmit="event.preventDefault(); if(confirm('Supprimer cette session ?')) { const btn = document.getElementById('del-{{ $session->id }}'); btn.click(); }" style="display:none;">
-                                        @csrf
-                                        @method('DELETE')
-                                        <button type="submit" id="del-{{ $session->id }}"></button>
-                                    </form>
-                                    <a href="javascript:void(0)" class="btn-delete" title="Supprimer" onclick="if(confirm('Supprimer cette session ?')) { const btn = document.getElementById('del-{{ $session->id }}'); if(btn) btn.click(); }"><i class="ph ph-trash"></i></a>
-                                </div>
-                            </td>
-                        </tr>
-                        @endforeach
-                    </tbody>
-                </table>
-                <div id="noSessionsMessage" class="text-center py-4" style="display: none;">
-                    <i class="ph ph-whatsapp-logo" style="font-size: 3rem; color: var(--gray); opacity: 0.5;"></i>
-                    <p class="mt-3" style="color: var(--gray);">Aucune session WhatsApp connectée</p>
-                    @if(isset($canCreateSession) && $canCreateSession)
-                    <button type="button" class="btn btn-primary mt-2" data-bs-toggle="modal" data-bs-target="#connectWhatsAppModal">
-                        <i class="ph ph-qr-code"></i> Connecter WhatsApp
-                    </button>
-                    @endif
-                </div>
+            <div class="quick">
+                <a href="{{ route('sessions.create') }}">
+                    <span class="icon-tile tone-green"><i class="ph ph-qr-code"></i></span>
+                    <div><b>Connecter WhatsApp</b><small>QR code ou code à 8 caractères</small></div>
+                </a>
+                <a href="{{ route('features') }}" target="_blank" rel="noopener">
+                    <span class="icon-tile tone-blue"><i class="ph ph-terminal-window"></i></span>
+                    <div><b>Découvrir les commandes</b><small>.menu, .tiktok, .sticker…</small></div>
+                </a>
+                <a href="{{ route('profile.edit') }}">
+                    <span class="icon-tile tone-yellow"><i class="ph ph-shield-check"></i></span>
+                    <div><b>Sécuriser mon compte</b><small>Profil et mot de passe</small></div>
+                </a>
             </div>
         </div>
     </div>
-</div>
-
-<!-- Connect WhatsApp Modal -->
-<div class="modal fade" id="connectWhatsAppModal" tabindex="-1" aria-labelledby="connectWhatsAppModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered">
-        <div class="modal-content" style="border: none; border-radius: 24px; overflow: hidden;">
-            <div class="modal-header" style="background: linear-gradient(135deg, var(--primary), var(--primary-dark)); padding: 20px 25px;">
-                <h5 class="modal-title text-white" id="connectWhatsAppModalLabel">
-                    <i class="ph ph-device-mobile"></i> Connecter WhatsApp
-                </h5>
-                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body" style="padding: 30px;">
-                <form id="connectForm" method="POST" action="{{ route('sessions.store') }}">
-                    @csrf
-                    <div class="mb-3">
-                        <label for="sessionName" class="form-label" style="font-weight: 600; color: var(--dark);">
-                            Nom de l'appareil
-                        </label>
-                        <input type="text" class="form-control" id="sessionName" name="device_name" placeholder="Ex: Mon iPhone, Samsung de bureau..." required style="padding: 14px 18px; border-radius: 12px; border: 2px solid #e9ecef;">
-                        <small class="text-muted">Ce nom vous aidera à identifier cet appareil dans la liste</small>
-                    </div>
-                    
-                    <div class="alert" style="background: rgba(74, 143, 216, 0.1); border: none; border-radius: 12px; padding: 15px;">
-                        <i class="ph ph-info" style="color: var(--primary);"></i>
-                        <span style="color: var(--dark);">Vous êtes sur le plan gratuit: 1 session maximale</span>
-                    </div>
-                    
-                    <button type="submit" class="btn w-100" style="background: linear-gradient(135deg, var(--secondary), var(--secondary-dark)); border: none; padding: 14px; border-radius: 12px; font-weight: 600; color: white;">
-                        <i class="ph ph-qr-code"></i> Générer le QR Code
-                    </button>
-                </form>
-            </div>
-        </div>
-    </div>
-</div>
-
-
-
 @endsection
