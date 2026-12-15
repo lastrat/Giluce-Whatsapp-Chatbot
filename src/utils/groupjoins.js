@@ -4,17 +4,24 @@
  * WhatsApp does not expose the join date of existing members, so we keep our
  * own log. Each join arrives as a system ("stub") message carrying the server
  * timestamp, including joins that happened while the bot was offline.
+ * Older joins are recovered on request from the linked phone's chat history.
  *
  * database/groupjoins.json:
- *   { since: { <sessionId>: ms }, groups: { <groupId>: [{ lid, pn, name, at }] } }
+ *   {
+ *     since: { <sessionId>: ms },
+ *     groups: { <groupId>: [{ lid, pn, name, nameAt, at }] },
+ *     history: { <sessionId>: { <groupId>: { id, fromMe, at } } }  // oldest message read so far
+ *   }
  */
 
 const fs = require('fs');
 const path = require('path');
-const { WAMessageStubType } = require('@whiskeysockets/baileys');
+const { WAMessageStubType, proto } = require('@whiskeysockets/baileys');
 
 const DEFAULT_FILE = path.join(__dirname, '../../database/groupjoins.json');
 const DAY = 24 * 3600 * 1000;
+const ON_DEMAND = proto.HistorySync.HistorySyncType.ON_DEMAND;
+const HISTORY_PAGE = 50;
 
 const JOIN_STUBS = new Set([
     WAMessageStubType.GROUP_PARTICIPANT_ADD,
@@ -32,12 +39,12 @@ let cache = null;
 const load = () => {
     if (cache) return cache;
     if (!fs.existsSync(file)) {
-        cache = { since: {}, groups: {} };
+        cache = { since: {}, groups: {}, history: {} };
         return cache;
     }
     // A corrupted file must throw here: starting empty would overwrite the log
     const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    cache = { since: data.since || {}, groups: data.groups || {} };
+    cache = { since: data.since || {}, groups: data.groups || {}, history: data.history || {} };
     return cache;
 };
 
@@ -78,11 +85,15 @@ const recordMessages = (messages) => {
     let added = 0;
     let changed = false;
 
-    for (const msg of messages || []) {
+    // Joins first: history lists the newest messages before the join itself
+    const isJoin = (m) => JOIN_STUBS.has(m?.messageStubType);
+    const ordered = [...(messages || [])].sort((a, b) => isJoin(b) - isJoin(a));
+
+    for (const msg of ordered) {
         const groupId = msg?.key?.remoteJid;
         if (!groupId?.endsWith('@g.us')) continue;
 
-        if (JOIN_STUBS.has(msg.messageStubType)) {
+        if (isJoin(msg)) {
             const at = Number(msg.messageTimestamp) * 1000;
             if (!at) continue;
             const joins = data.groups[groupId] || (data.groups[groupId] = []);
@@ -98,9 +109,12 @@ const recordMessages = (messages) => {
             // The join event has no name: learn it when the person writes
             const sender = parseParticipant({ id: msg.key.participant, phoneNumber: msg.key.participantAlt });
             if (!sender) continue;
+            const sentAt = Number(msg.messageTimestamp) * 1000 || 0;
             for (const join of data.groups[groupId]) {
-                if (join.name !== msg.pushName && samePerson(join, sender)) {
+                // History brings old messages: keep the most recent name
+                if (join.name !== msg.pushName && sentAt >= (join.nameAt || 0) && samePerson(join, sender)) {
                     join.name = msg.pushName;
+                    join.nameAt = sentAt;
                     changed = true;
                 }
             }
@@ -126,8 +140,96 @@ const attach = (sock) => {
         }
     });
     sock.ev.on('messages.upsert', ({ messages }) => safely(() => recordMessages(messages)));
-    // Sent by WhatsApp right after linking: may contain a few older joins
+    // Sent by WhatsApp right after linking, and in reply to loadHistory()
     sock.ev.on('messaging-history.set', ({ messages }) => safely(() => recordMessages(messages)));
+};
+
+// ==================== OLDER HISTORY ====================
+
+const sessionId = (sock) => sock?.giluceSession?.id || 'default';
+const running = new Set();
+
+/** Asks the phone for the messages before `cursor`. Resolves to null if it does not answer. */
+const requestPage = (sock, groupId, cursor, timeout) => new Promise((resolve, reject) => {
+    const finish = (fn, value) => {
+        clearTimeout(timer);
+        sock.ev.off('messaging-history.set', onHistory);
+        fn(value);
+    };
+    const onHistory = ({ syncType, messages = [], chats = [] }) => {
+        if (syncType !== ON_DEMAND) return;
+        const ours = messages.filter(m => m?.key?.remoteJid === groupId);
+        const empty = !messages.length && !chats.length;
+        if (ours.length || empty || chats.some(c => c.id === groupId)) finish(resolve, ours);
+    };
+    const timer = setTimeout(() => finish(resolve, null), timeout);
+    sock.ev.on('messaging-history.set', onHistory);
+    sock.fetchMessageHistory(
+        HISTORY_PAGE, { remoteJid: groupId, id: cursor.id, fromMe: !!cursor.fromMe }, cursor.at
+    ).catch(err => finish(reject, err));
+});
+
+/**
+ * Reads the group's history backwards, from `anchor` (a recent message) or from
+ * where the previous call stopped, until `start`. Joins are recorded by attach().
+ * Returns 'done', 'end' (nothing older), 'timeout' (phone silent), 'limit' or 'busy'.
+ */
+const loadHistory = async (sock, groupId, start, anchor, { timeout = 30000, budget = 4 * 60000, pause = 500 } = {}) => {
+    const id = sessionId(sock);
+    const saved = load().history[id]?.[groupId];
+    let cursor = saved || {
+        id: anchor.key.id, fromMe: !!anchor.key.fromMe, at: Number(anchor.messageTimestamp) * 1000
+    };
+    if (cursor.at <= start) return 'done';
+    // One request at a time per session: replies do not say which request they answer
+    if (running.has(id)) return 'busy';
+    running.add(id);
+
+    const deadline = Date.now() + budget;
+    const seen = new Set([cursor.id]);
+    const names = new Map();
+    let status = 'limit';
+    let total = 0;
+    try {
+        while (Date.now() < deadline) {
+            const page = await requestPage(sock, groupId, cursor, timeout);
+            if (!page) { status = 'timeout'; break; }
+
+            let progressed = false;
+            for (const m of page) {
+                const at = Number(m.messageTimestamp) * 1000;
+                if (m.pushName && m.key.participant && !names.has(m.key.participant)) {
+                    names.set(m.key.participant, { key: m.key, pushName: m.pushName, messageTimestamp: m.messageTimestamp });
+                }
+                if (!m.key.id || !at || seen.has(m.key.id)) continue;
+                seen.add(m.key.id);
+                total++;
+                if (at <= cursor.at) {
+                    cursor = { id: m.key.id, fromMe: !!m.key.fromMe, at };
+                    progressed = true;
+                }
+            }
+            if (!progressed) { status = 'end'; break; }
+
+            const { history } = load();
+            (history[id] || (history[id] = {}))[groupId] = cursor;
+            save();
+            if (cursor.at <= start) { status = 'done'; break; }
+            await new Promise(r => setTimeout(r, pause));
+        }
+    } finally {
+        running.delete(id);
+        // People write after joining, so their name was read before their join
+        recordMessages([...names.values()]);
+        console.log(`[GroupJoins] ${groupId}: ${total} old message(s) read, back to ${new Date(cursor.at).toISOString()} (${status})`);
+    }
+    return status;
+};
+
+/** Joins of this group are known from this date (ms), or null. */
+const getCoverageStart = (sock, groupId) => {
+    const dates = [getTrackingStart(sock), load().history[sessionId(sock)]?.[groupId]?.at].filter(Boolean);
+    return dates.length ? Math.min(...dates) : null;
 };
 
 /** When this session started recording joins (ms), or null. */
@@ -232,6 +334,8 @@ module.exports = {
     recordMessages,
     getJoins,
     getTrackingStart,
+    getCoverageStart,
+    loadHistory,
     parsePeriod,
     samePerson,
     parseParticipant,

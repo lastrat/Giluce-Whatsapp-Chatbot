@@ -3,7 +3,7 @@
  */
 
 const config = require('../../config');
-const { getJoins, getTrackingStart, parsePeriod, parseParticipant, samePerson } = require('../../src/utils/groupjoins');
+const { getJoins, getCoverageStart, loadHistory, parsePeriod, parseParticipant, samePerson } = require('../../src/utils/groupjoins');
 
 const MAX_LINES = 200;
 
@@ -27,6 +27,15 @@ const USAGE = [
 const formatDate = (ms) => new Date(ms).toLocaleString('fr-FR', {
     timeZone: config.timezone, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'
 });
+
+/** Why the list may be incomplete, by loadHistory() status. */
+const HISTORY_ISSUES = {
+    end: "Le téléphone lié au bot n'a pas d'historique plus ancien pour ce groupe.",
+    timeout: "Le téléphone lié au bot n'a pas renvoyé la suite de l'historique. Vérifiez qu'il est allumé et connecté à Internet, puis relancez la commande.",
+    limit: "L'historique est long : relancez la commande pour continuer la recherche.",
+    busy: "Une recherche est déjà en cours : réessayez dans quelques minutes.",
+    error: "La lecture de l'historique a échoué : réessayez plus tard."
+};
 
 /** Find the phone number behind a LID when the join event did not include it. */
 const resolvePhone = async (sock, join, members) => {
@@ -71,11 +80,20 @@ module.exports = {
             const period = parsePeriod(words.join(' '), config.timezone);
             if (!period) return await reply(USAGE);
 
-            // The log only starts when the bot was first run with this feature
-            const since = getTrackingStart(sock);
-            const warning = !since || period.start < since
-                ? `\n\n⚠️ Le bot enregistre les arrivées depuis le ${formatDate(since || Date.now())}. La liste peut être incomplète avant cette date.`
-                : '';
+            // Joins older than the bot's own log are read from the phone's history
+            let warning = '';
+            const known = getCoverageStart(sock, from);
+            if (!known || period.start < known) {
+                await reply("⏳ Je remonte l'historique du groupe, cela peut prendre quelques minutes…");
+                const status = await loadHistory(sock, from, period.start, msg).catch(err => {
+                    console.error('[nouveaux cmd] history error:', err);
+                    return 'error';
+                });
+                if (status !== 'done') {
+                    const start = getCoverageStart(sock, from) || Date.now();
+                    warning = `\n\n⚠️ Liste complète seulement depuis le ${formatDate(start)}. ${HISTORY_ISSUES[status]}`;
+                }
+            }
 
             const joins = getJoins(from, period.start, period.end);
             if (!joins.length) {
