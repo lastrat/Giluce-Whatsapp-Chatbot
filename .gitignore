@@ -69,4 +69,5 @@ comix-downloader/src/__pycache__/
 .env.testing
 
 # Quiz and data files
+database/groupjoins.json*
 database/quiz_anime*.txt

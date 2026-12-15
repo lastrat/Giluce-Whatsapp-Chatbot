@@ -16,6 +16,7 @@ try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
 const config = require('./config');
 const sessionManager = require('./src/sessionManager');
 const handler = require('./src/handler');
+const groupJoins = require('./src/utils/groupjoins');
 const QRCode = require('qrcode-terminal');
 const webInterface = require('./src/web');
 
@@ -39,6 +40,7 @@ const startBot = async () => {
                 console.error('[GroupUpdate] error:', err.message));
         });
         handler.initializeAntiCall(sock);
+        groupJoins.attach(sock); // join log used by .nouveaux
     };
 
     // Admin session: QR in the terminal + legacy page on http://localhost:3000

@@ -115,6 +115,7 @@ module.exports = {
 │ ├ .demote - Rétrograder
 │ ├ .welcome - Welcome
 │ ├ .tagall - Mentionner tous
+│ ├ .nouveaux - Arrivées par période
 │ └ .antilink - Anti-lien
 │
 │ 🤖 Automation

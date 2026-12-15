@@ -29,6 +29,7 @@
                 ['kick', 'Exclure un membre'],
                 ['groupinfo', 'Informations du groupe'],
                 ['groupstats', 'Statistiques du jour'],
+                ['nouveaux', 'Liste des arrivées sur une période'],
             ],
         ],
         [
